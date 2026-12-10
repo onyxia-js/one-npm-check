@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { constants } from 'node:fs'
-import { access, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
+import { access, mkdtemp, readdir, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -36,6 +36,7 @@ const usage = `Usage: bunx one-npm-check <npm-package> [version-or-tag] [--debug
 Scans declared ESM entry files across Bun's installed production dependency tree.
 Falls back to default entry files. Includes installed peer and optional dependencies.
 Follows relative module imports and re-exports from those entries. Skips web-only files and React subtrees.
+The scan directory is kept for source inspection.
 Stock Bun relaunches through the installed One CLI when available.
 Use --debug to print the installed dependency tree before scanning.
 Finding colors show estimated replacement difficulty when known:
@@ -179,167 +180,164 @@ async function main(args: string[]) {
   }
 
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'one-npm-check-'))
-  try {
-    await Bun.write(
-      join(directory, 'package.json'),
-      JSON.stringify({ private: true, dependencies: { [name]: version } }),
-    )
-    const install = Bun.spawn(
-      [process.execPath, 'install', '--production', '--ignore-scripts', '--linker=hoisted'],
-      { cwd: directory, stdout: 'inherit', stderr: 'inherit' },
-    )
-    if ((await install.exited) !== 0) return 2
-    if (debug) await printDependencyTree(directory, name)
+  console.log(`Scan directory: ${directory}`)
+  await Bun.write(
+    join(directory, 'package.json'),
+    JSON.stringify({ private: true, dependencies: { [name]: version } }),
+  )
+  const install = Bun.spawn(
+    [process.execPath, 'install', '--production', '--ignore-scripts', '--linker=hoisted'],
+    { cwd: directory, stdout: 'inherit', stderr: 'inherit' },
+  )
+  if ((await install.exited) !== 0) return 2
+  if (debug) await printDependencyTree(directory, name)
 
-    let scanned = 0
-    let findings = 0
-    let incomplete = 0
-    const scannedFiles = new Set<string>()
-    async function scanFile(file: string, root: string, importChain: string[] = []) {
-      if (scannedFiles.has(file)) return
-      const subpath = relative(root, file)
-      if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) ||
-          subpath.split(sep).includes('node_modules')) return
-      if (/\.d\.[cm]?ts$/.test(file)) return
-      const css = file.endsWith('.css')
-      if (!css && !sourceFile.test(file)) return
-      const platform = platformOf(css ? basename(file, '.css') : file)
-      if (!includesTarget('native', platform)) return
+  let scanned = 0
+  let findings = 0
+  let incomplete = 0
+  const scannedFiles = new Set<string>()
+  async function scanFile(file: string, root: string, importChain: string[] = []) {
+    if (scannedFiles.has(file)) return
+    const subpath = relative(root, file)
+    if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) ||
+        subpath.split(sep).includes('node_modules')) return
+    if (/\.d\.[cm]?ts$/.test(file)) return
+    const css = file.endsWith('.css')
+    if (!css && !sourceFile.test(file)) return
+    const platform = platformOf(css ? basename(file, '.css') : file)
+    if (!includesTarget('native', platform)) return
 
-      scannedFiles.add(file)
-      const label = relative(directory, file)
-      const source = await Bun.file(file).text()
-      scanned++
-      const reportFinding = (
-        code: string,
-        offset: number | undefined,
-        message: string,
-        fix?: Parameters<Report>[4],
-      ) => {
-        if (code.startsWith('perf-')) return
-        console.log()
-        if (code === 'parse' || code === 'css-syntax' || code === 'css-scan') incomplete++
-        else findings++
-        let location = file
-        if (offset !== undefined) {
-          const before = source.slice(0, offset)
-          const lines = before.split(/\r\n|[\r\n\f]/)
-          location += `:${lines.length}:${lines.at(-1)!.length + 1}`
-        }
-        const color = Bun.enableANSIColors ? findingColor(code, message, Boolean(fix)) : undefined
-        const description = color ? `\x1b[${color}m${message}\x1b[39m` : message
-        console.log(`[${code}] ${description}\n${location}`)
-        if (importChain.length) console.log(`Imported via ${importChain.join(' → ')}`)
+    scannedFiles.add(file)
+    const label = relative(directory, file)
+    const source = await Bun.file(file).text()
+    scanned++
+    const reportFinding = (
+      code: string,
+      offset: number | undefined,
+      message: string,
+      fix?: Parameters<Report>[4],
+    ) => {
+      if (code.startsWith('perf-')) return
+      console.log()
+      if (code === 'parse' || code === 'css-syntax' || code === 'css-scan') incomplete++
+      else findings++
+      let location = file
+      if (offset !== undefined) {
+        const before = source.slice(0, offset)
+        const lines = before.split(/\r\n|[\r\n\f]/)
+        location += `:${lines.length}:${lines.at(-1)!.length + 1}`
       }
-      const reportedOffsets = new Set<number>()
-      const report: Report = (code, offset, message, _hint, fix) => {
-        if (code === 'browser-global') {
-          if (/^"(?:document|window|self|globalThis)(?:\.document)?\.(?:createRange|getSelection)"/.test(message))
-            return
-          reportedOffsets.add(offset)
-        }
-        reportFinding(code, offset, message, fix)
-      }
-      if (css) {
-        if (!cssScannerAvailable) {
-          reportFinding(
-            'css-scan',
-            undefined,
-            'CSS scanning requires One’s Bun runtime. Install the One CLI or set ONE_CLI_PREFIX to its installation prefix.',
-          )
+      const color = Bun.enableANSIColors ? findingColor(code, message, Boolean(fix)) : undefined
+      const description = color ? `\x1b[${color}m${message}\x1b[39m` : message
+      console.log(`[${code}] ${description}\n${location}`)
+      if (importChain.length) console.log(`Imported via ${importChain.join(' → ')}`)
+    }
+    const reportedOffsets = new Set<number>()
+    const report: Report = (code, offset, message, _hint, fix) => {
+      if (code === 'browser-global') {
+        if (/^"(?:document|window|self|globalThis)(?:\.document)?\.(?:createRange|getSelection)"/.test(message))
           return
-        }
-        try {
-          checkStylesheet(source, 0, report, true)
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error)
-          reportFinding('css-scan', undefined, `CSS scanner failed without a source location: ${message}`)
-        }
+        reportedOffsets.add(offset)
+      }
+      reportFinding(code, offset, message, fix)
+    }
+    if (css) {
+      if (!cssScannerAvailable) {
+        reportFinding(
+          'css-scan',
+          undefined,
+          'CSS scanning requires One’s Bun runtime. Install the One CLI or set ONE_CLI_PREFIX to its installation prefix.',
+        )
         return
       }
-      const info = checkJavaScript(label, source, 'native', report, platform)
-      if (!info || info.browser || info.boundary === 'server') return
-      const { program } = parseSync(label, source, /\.[cm]?js$/.test(label) ? { lang: 'jsx' } : undefined)
-      checkWebApis(program, visitorKeys, (code, offset, message) => {
-        if (!reportedOffsets.has(offset)) report(code, offset, message)
-      })
-      for (const edge of info.imports) {
-        if (edge.scope === 'server') continue
-        if (/^react-dom\/client(?:\.js)?$/.test(edge.name)) {
-          report('react-dom-client', edge.start, 'React DOM client roots require a browser DOM.')
-        }
-        if (!/^\.\.?\//.test(edge.name)) continue
-        let imported: string
-        try {
-          imported = Bun.resolveSync(edge.name, dirname(file))
-        } catch {
-          continue
-        }
-        await scanFile(imported, root, [...importChain, file])
+      try {
+        checkStylesheet(source, 0, report, true)
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        reportFinding('css-scan', undefined, `CSS scanner failed without a source location: ${message}`)
       }
+      return
     }
+    const info = checkJavaScript(label, source, 'native', report, platform)
+    if (!info || info.browser || info.boundary === 'server') return
+    const { program } = parseSync(label, source, /\.[cm]?js$/.test(label) ? { lang: 'jsx' } : undefined)
+    checkWebApis(program, visitorKeys, (code, offset, message) => {
+      if (!reportedOffsets.has(offset)) report(code, offset, message)
+    })
+    for (const edge of info.imports) {
+      if (edge.scope === 'server') continue
+      if (/^react-dom\/client(?:\.js)?$/.test(edge.name)) {
+        report('react-dom-client', edge.start, 'React DOM client roots require a browser DOM.')
+      }
+      if (!/^\.\.?\//.test(edge.name)) continue
+      let imported: string
+      try {
+        imported = Bun.resolveSync(edge.name, dirname(file))
+      } catch {
+        continue
+      }
+      await scanFile(imported, root, [...importChain, file])
+    }
+  }
 
-    async function scanPackages(path: string) {
-      const entries = await readdir(path, { withFileTypes: true }).catch((error) => {
-        if (error.code === 'ENOENT') return []
-        throw error
-      })
-      for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+  async function scanPackages(path: string) {
+    const entries = await readdir(path, { withFileTypes: true }).catch((error) => {
+      if (error.code === 'ENOENT') return []
+      throw error
+    })
+    for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (
+        !entry.isDirectory() ||
+        entry.name.startsWith('.') ||
+        skippedPackages.has(entry.name)
+      )
+        continue
+      const root = join(path, entry.name)
+      if (entry.name.startsWith('@')) {
+        await scanPackages(root)
+        continue
+      }
+      const manifest = Bun.file(join(root, 'package.json'))
+      if (!(await manifest.exists())) continue
+      const pkg: PackageManifest = await manifest.json()
+      const files = new Set<string>()
+      for (const target of entryTargets(pkg)) {
+        const file = resolve(root, target)
+        const subpath = relative(root, file)
         if (
-          !entry.isDirectory() ||
-          entry.name.startsWith('.') ||
-          skippedPackages.has(entry.name)
+          !subpath || subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath)
         )
           continue
-        const root = join(path, entry.name)
-        if (entry.name.startsWith('@')) {
-          await scanPackages(root)
+        if (subpath.includes('*')) {
+          const pattern = subpath.split('*').map((part) => part.replace(/([?{}\[\]\\])/g, '\\$1')).join('**')
+          const matcher = new RegExp('^' + subpath.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.*)') + '$')
+          for await (const match of new Bun.Glob(pattern).scan({ cwd: root })) {
+            if (matcher.test(match) && !match.split(sep).includes('node_modules'))
+              files.add(join(root, match))
+          }
           continue
         }
-        const manifest = Bun.file(join(root, 'package.json'))
-        if (!(await manifest.exists())) continue
-        const pkg: PackageManifest = await manifest.json()
-        const files = new Set<string>()
-        for (const target of entryTargets(pkg)) {
-          const file = resolve(root, target)
-          const subpath = relative(root, file)
-          if (
-            !subpath || subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath)
-          )
-            continue
-          if (subpath.includes('*')) {
-            const pattern = subpath.split('*').map((part) => part.replace(/([?{}\[\]\\])/g, '\\$1')).join('**')
-            const matcher = new RegExp('^' + subpath.split('*').map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('(.*)') + '$')
-            for await (const match of new Bun.Glob(pattern).scan({ cwd: root })) {
-              if (matcher.test(match) && !match.split(sep).includes('node_modules'))
-                files.add(join(root, match))
-            }
-            continue
-          }
-          const candidates = [
-            file,
-            ...extensions.map((ext) => file + ext),
-            ...extensions.map((ext) => join(file, 'index' + ext)),
-          ]
-          for (const candidate of candidates) {
-            if ((await Bun.file(candidate).stat().catch(() => null))?.isFile()) {
-              files.add(candidate)
-              break
-            }
+        const candidates = [
+          file,
+          ...extensions.map((ext) => file + ext),
+          ...extensions.map((ext) => join(file, 'index' + ext)),
+        ]
+        for (const candidate of candidates) {
+          if ((await Bun.file(candidate).stat().catch(() => null))?.isFile()) {
+            files.add(candidate)
+            break
           }
         }
-        for (const file of [...files].sort()) await scanFile(file, root)
-        await scanPackages(join(root, 'node_modules'))
       }
+      for (const file of [...files].sort()) await scanFile(file, root)
+      await scanPackages(join(root, 'node_modules'))
     }
-
-    await scanPackages(join(directory, 'node_modules'))
-    console.log()
-    console.log(`Scanned ${scanned} files. ${findings} findings, ${incomplete} parse diagnostics.`)
-    return incomplete ? 2 : findings ? 1 : 0
-  } finally {
-    await rm(directory, { recursive: true, force: true })
   }
+
+  await scanPackages(join(directory, 'node_modules'))
+  console.log()
+  console.log(`Scanned ${scanned} files. ${findings} findings, ${incomplete} parse diagnostics.`)
+  return incomplete ? 2 : findings ? 1 : 0
 }
 
 try {
