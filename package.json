@@ -3,6 +3,14 @@
   "version": "0.2.0",
   "description": "Scan npm package entry points for One native compatibility",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/onyxia-js/one-npm-check.git"
+  },
+  "homepage": "https://github.com/onyxia-js/one-npm-check#readme",
+  "bugs": {
+    "url": "https://github.com/onyxia-js/one-npm-check/issues"
+  },
   "type": "module",
   "bin": {
     "one-npm-check": "cli.ts"

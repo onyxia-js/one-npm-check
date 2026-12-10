@@ -7,12 +7,7 @@ import { fileURLToPath } from 'node:url'
 import type { FileSink } from 'bun'
 import { checkWebApis } from './web-apis'
 
-let oneManifest: string
-try {
-  oneManifest = import.meta.resolve('one/package.json')
-} catch {
-  oneManifest = new URL('../one/package.json', import.meta.url).href
-}
+const oneManifest = import.meta.resolve('one/package.json')
 const checker = join(dirname(fileURLToPath(oneManifest)), 'dist-lib/packages/one/src/check')
 const { checkStylesheet } = await import(join(checker, 'css.js'))
 const { checkJavaScript, includesTarget, platformOf, sourceFile } =
