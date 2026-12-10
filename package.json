@@ -1,0 +1,14 @@
+{
+  "name": "one-npm-check",
+  "version": "0.1.0",
+  "description": "Scan npm package entry points for One native compatibility",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "one-npm-check": "./cli.ts"
+  },
+  "files": ["cli.ts"],
+  "dependencies": {
+    "one": "3.2.5"
+  }
+}
