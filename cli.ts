@@ -4,6 +4,7 @@ import { access, mkdtemp, readdir, realpath } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import type { FileSink } from 'bun'
 import { checkWebApis } from './web-apis'
 
 let oneManifest: string
@@ -36,7 +37,7 @@ const usage = `Usage: bunx one-npm-check <npm-package> [version-or-tag] [--debug
 Scans declared ESM entry files across Bun's installed production dependency tree.
 Falls back to default entry files. Includes installed peer and optional dependencies.
 Follows relative module imports and re-exports from those entries. Skips web-only files and React subtrees.
-The scan directory is kept for source inspection.
+The scan directory and its findings.log are kept for source inspection.
 Stock Bun relaunches through the installed One CLI when available.
 Use --debug to print the installed dependency tree before scanning.
 Use --trace to show the import chain for findings in imported files.
@@ -182,15 +183,18 @@ async function main(args: string[]) {
   }
 
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'one-npm-check-'))
+  const log = Bun.file(join(directory, 'findings.log')).writer()
   try {
-    return await scan(directory, { name, version, debug, trace, cssScannerAvailable })
+    return await scan(directory, log, { name, version, debug, trace, cssScannerAvailable })
   } finally {
+    await log.end()
     console.log(`\nScan directory: ${directory}`)
   }
 }
 
 async function scan(
   directory: string,
+  log: FileSink,
   options: { name: string; version: string; debug: boolean; trace: boolean; cssScannerAvailable: boolean },
 ) {
   const { name, version, debug, trace, cssScannerAvailable } = options
@@ -231,7 +235,7 @@ async function scan(
       fix?: Parameters<Report>[4],
     ) => {
       if (code.startsWith('perf-')) return
-      console.log()
+      const separator = findings + incomplete > 0 ? '\n' : ''
       if (code === 'parse' || code === 'css-syntax' || code === 'css-scan') incomplete++
       else findings++
       let location = label
@@ -242,8 +246,10 @@ async function scan(
       }
       const color = Bun.enableANSIColors ? findingColor(code, message, Boolean(fix)) : undefined
       const description = color ? `\x1b[${color}m${message}\x1b[39m` : message
-      console.log(`[${code}] ${description}\n${location}`)
-      if (importChain.length) console.log(`Imported via ${importChain.join(' → ')}`)
+      const traceLine = importChain.length ? `\nImported via ${importChain.join(' → ')}` : ''
+      const details = `\n${location}${traceLine}`
+      console.log(`\n[${code}] ${description}${details}`)
+      log.write(`${separator}[${code}] ${message}${details}\n`)
     }
     const reportedOffsets = new Set<number>()
     const report: Report = (code, offset, message, _hint, fix) => {
