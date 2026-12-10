@@ -16,6 +16,10 @@ const { checkStylesheet } = await import(join(checker, 'css.js'))
 const { checkJavaScript, includesTarget, platformOf, sourceFile } =
   await import(join(checker, 'javascript.js'))
 
+const { parseSync, visitorKeys } = await import(
+  join(dirname(checker), '../../one-bundler/src/oxc.js')
+)
+
 type Report = (
   code: string,
   offset: number,
@@ -23,6 +27,86 @@ type Report = (
   hint?: string,
   fix?: { start: number; end: number; text: string },
 ) => void
+
+const unsupportedElementMembers = new Set([
+  'adoptedStyleSheets',
+  'appendChild',
+  'attachShadow',
+  'cloneNode',
+  'innerHTML',
+  'insertAdjacentHTML',
+  'insertBefore',
+  'insertRule',
+  'outerHTML',
+  'removeChild',
+  'replaceChild',
+  'replaceChildren',
+  'shadowRoot',
+])
+
+type AstNode = {
+  type: string
+  start: number
+  name?: string
+  value?: unknown
+  computed?: boolean
+  object?: AstNode
+  property?: AstNode
+  key?: AstNode
+  callee?: AstNode
+  arguments?: AstNode[]
+}
+
+function staticProperty(key: AstNode | undefined, computed: boolean | undefined) {
+  if (key?.type === 'Identifier' && !computed) return key.name
+  if (key?.type === 'Literal' && typeof key.value === 'string') return key.value
+}
+
+function checkElementApis(file: string, source: string, report: Report) {
+  const { program } = parseSync(file, source, /\.[cm]?js$/.test(file) ? { lang: 'jsx' } : undefined)
+
+  function visit(node: AstNode, parent?: AstNode) {
+    let key: AstNode | undefined
+    if (node.type === 'MemberExpression') key = node.property
+    if (node.type === 'Property' && parent?.type === 'ObjectPattern') key = node.key
+    const name = staticProperty(key, node.computed)
+    if (key && name && unsupportedElementMembers.has(name)) {
+      report(
+        'element-api',
+        node.start,
+        `"${name}" requires a browser DOM when used on a DOM object.`,
+      )
+    }
+    if (node.type === 'CallExpression' && node.callee?.type === 'MemberExpression') {
+      const method = staticProperty(node.callee.property, node.callee.computed)
+      const context = node.arguments?.[0]
+      if (
+        method === 'getContext' &&
+        context?.type === 'Literal' &&
+        typeof context.value === 'string' &&
+        ['2d', 'webgl', 'webgl2', 'experimental-webgl', 'bitmaprenderer'].includes(context.value)
+      ) {
+        report(
+          'canvas-context',
+          context.start,
+          `Canvas context "${context.value}" is unavailable on One native canvas elements.`,
+        )
+      }
+    }
+    for (const key of visitorKeys[node.type] ?? []) {
+      const children = Reflect.get(node, key)
+      if (Array.isArray(children)) {
+        for (const child of children) {
+          if (child?.type) visit(child, node)
+        }
+      } else if (children?.type) {
+        visit(children, node)
+      }
+    }
+  }
+
+  visit(program)
+}
 
 const skippedPackages = new Set(['react', 'react-dom'])
 
@@ -121,7 +205,7 @@ async function printDependencyTree(directory: string, name: string) {
 
 function findingColor(code: string, message: string, hasFix: boolean) {
   if (hasFix) return 32
-  if (code === 'react-dom-client' || code === 'web-import') return 31
+  if (code === 'react-dom-client' || code === 'web-import' || code === 'canvas-context') return 31
   if (code !== 'browser-global') return
   const api = /^"([^"]+)"/.exec(message)?.[1]?.replace(/^(?:window|globalThis|self)\./, '')
   switch (api) {
@@ -219,8 +303,11 @@ async function main(args: string[]) {
         const description = color ? `\x1b[${color}m${message}\x1b[39m` : message
         console.log(`[${code}] ${description}\n${location}`)
       }
-      const report: Report = (code, offset, message, _hint, fix) =>
+      const reportedOffsets = new Set<number>()
+      const report: Report = (code, offset, message, _hint, fix) => {
+        if (code === 'browser-global') reportedOffsets.add(offset)
         reportFinding(code, offset, message, fix)
+      }
       if (css) {
         if (!cssScannerAvailable) {
           reportFinding(
@@ -239,7 +326,10 @@ async function main(args: string[]) {
         return
       }
       const info = checkJavaScript(label, source, 'native', report, platform)
-      if (!info || info.browser) return
+      if (!info || info.browser || info.boundary === 'server') return
+      checkElementApis(label, source, (code, offset, message) => {
+        if (!reportedOffsets.has(offset)) report(code, offset, message)
+      })
       for (const edge of info.imports) {
         if (edge.scope !== 'server' && /^react-dom\/client(?:\.js)?$/.test(edge.name)) {
           report('react-dom-client', edge.start, 'React DOM client roots require a browser DOM.')
