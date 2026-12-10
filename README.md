@@ -3,10 +3,10 @@
 Scan an npm package’s declared entry points and its installed production dependencies for One native compatibility.
 
 ```sh
-bunx one-npm-check <npm-package> [version-or-tag] [--debug]
+bunx one-npm-check <npm-package> [version-or-tag] [--debug] [--trace]
 ```
 
-The scan prefers ESM entries and falls back to default entries. It follows statically resolvable relative module imports and re-exports from those entries. It skips `react` and `react-dom`. Dependencies install in a temporary directory with lifecycle scripts disabled. The scanner prints the directory path and keeps it after the run so you can inspect the source.
+The scan prefers ESM entries and falls back to default entries. It follows statically resolvable relative module imports and re-exports from those entries. It skips `react` and `react-dom`. Dependencies install in a temporary directory with lifecycle scripts disabled. Finding paths are relative to the scan directory. The scanner prints that directory at the end and keeps it so you can inspect the source. Pass `--trace` to show import chains for findings in imported files.
 
 The scanner flags unsupported members on inferred DOM refs and query results, React DOM portals, and unsupported range and selection members. Findings marked `possible-element-api` or `possible-canvas-context` need a receiver type check.
 

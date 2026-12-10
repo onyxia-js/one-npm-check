@@ -31,7 +31,7 @@ type Report = (
 
 const skippedPackages = new Set(['react', 'react-dom'])
 
-const usage = `Usage: bunx one-npm-check <npm-package> [version-or-tag] [--debug]
+const usage = `Usage: bunx one-npm-check <npm-package> [version-or-tag] [--debug] [--trace]
 
 Scans declared ESM entry files across Bun's installed production dependency tree.
 Falls back to default entry files. Includes installed peer and optional dependencies.
@@ -39,6 +39,7 @@ Follows relative module imports and re-exports from those entries. Skips web-onl
 The scan directory is kept for source inspection.
 Stock Bun relaunches through the installed One CLI when available.
 Use --debug to print the installed dependency tree before scanning.
+Use --trace to show the import chain for findings in imported files.
 Finding colors show estimated replacement difficulty when known:
 green for a direct replacement, yellow for an adapter, red for substantial changes.
 Findings are static signals. Dynamic access and APIs outside One's rules may be missed.
@@ -147,7 +148,8 @@ async function main(args: string[]) {
     return 0
   }
   const debug = args.includes('--debug')
-  const positional = args.filter((arg) => arg !== '--debug')
+  const trace = args.includes('--trace')
+  const positional = args.filter((arg) => arg !== '--debug' && arg !== '--trace')
   const [name, version = 'latest'] = positional
   if (
     !name ||
@@ -180,7 +182,18 @@ async function main(args: string[]) {
   }
 
   const directory = await mkdtemp(join(await realpath(tmpdir()), 'one-npm-check-'))
-  console.log(`Scan directory: ${directory}`)
+  try {
+    return await scan(directory, { name, version, debug, trace, cssScannerAvailable })
+  } finally {
+    console.log(`\nScan directory: ${directory}`)
+  }
+}
+
+async function scan(
+  directory: string,
+  options: { name: string; version: string; debug: boolean; trace: boolean; cssScannerAvailable: boolean },
+) {
+  const { name, version, debug, trace, cssScannerAvailable } = options
   await Bun.write(
     join(directory, 'package.json'),
     JSON.stringify({ private: true, dependencies: { [name]: version } }),
@@ -221,7 +234,7 @@ async function main(args: string[]) {
       console.log()
       if (code === 'parse' || code === 'css-syntax' || code === 'css-scan') incomplete++
       else findings++
-      let location = file
+      let location = label
       if (offset !== undefined) {
         const before = source.slice(0, offset)
         const lines = before.split(/\r\n|[\r\n\f]/)
@@ -276,7 +289,7 @@ async function main(args: string[]) {
       } catch {
         continue
       }
-      await scanFile(imported, root, [...importChain, file])
+      await scanFile(imported, root, trace ? [...importChain, label] : undefined)
     }
   }
 
