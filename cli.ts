@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 import { constants } from 'node:fs'
-import { access, mkdtemp, readdir, rm } from 'node:fs/promises'
+import { access, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { checkWebApis } from './web-apis'
 
 let oneManifest: string
 try {
@@ -28,93 +29,13 @@ type Report = (
   fix?: { start: number; end: number; text: string },
 ) => void
 
-const unsupportedElementMembers = new Set([
-  'adoptedStyleSheets',
-  'appendChild',
-  'attachShadow',
-  'cloneNode',
-  'innerHTML',
-  'insertAdjacentHTML',
-  'insertBefore',
-  'insertRule',
-  'outerHTML',
-  'removeChild',
-  'replaceChild',
-  'replaceChildren',
-  'shadowRoot',
-])
-
-type AstNode = {
-  type: string
-  start: number
-  name?: string
-  value?: unknown
-  computed?: boolean
-  object?: AstNode
-  property?: AstNode
-  key?: AstNode
-  callee?: AstNode
-  arguments?: AstNode[]
-}
-
-function staticProperty(key: AstNode | undefined, computed: boolean | undefined) {
-  if (key?.type === 'Identifier' && !computed) return key.name
-  if (key?.type === 'Literal' && typeof key.value === 'string') return key.value
-}
-
-function checkElementApis(file: string, source: string, report: Report) {
-  const { program } = parseSync(file, source, /\.[cm]?js$/.test(file) ? { lang: 'jsx' } : undefined)
-
-  function visit(node: AstNode, parent?: AstNode) {
-    let key: AstNode | undefined
-    if (node.type === 'MemberExpression') key = node.property
-    if (node.type === 'Property' && parent?.type === 'ObjectPattern') key = node.key
-    const name = staticProperty(key, node.computed)
-    if (key && name && unsupportedElementMembers.has(name)) {
-      report(
-        'element-api',
-        node.start,
-        `"${name}" requires a browser DOM when used on a DOM object.`,
-      )
-    }
-    if (node.type === 'CallExpression' && node.callee?.type === 'MemberExpression') {
-      const method = staticProperty(node.callee.property, node.callee.computed)
-      const context = node.arguments?.[0]
-      if (
-        method === 'getContext' &&
-        context?.type === 'Literal' &&
-        typeof context.value === 'string' &&
-        ['2d', 'webgl', 'webgl2', 'experimental-webgl', 'bitmaprenderer'].includes(context.value)
-      ) {
-        report(
-          'canvas-context',
-          context.start,
-          `Canvas context "${context.value}" is unavailable on One native canvas elements.`,
-        )
-      }
-    }
-    for (const key of visitorKeys[node.type] ?? []) {
-      const children = Reflect.get(node, key)
-      if (Array.isArray(children)) {
-        for (const child of children) {
-          if (child?.type) visit(child, node)
-        }
-      } else if (children?.type) {
-        visit(children, node)
-      }
-    }
-  }
-
-  visit(program)
-}
-
 const skippedPackages = new Set(['react', 'react-dom'])
 
 const usage = `Usage: bunx one-npm-check <npm-package> [version-or-tag] [--debug]
 
 Scans declared ESM entry files across Bun's installed production dependency tree.
 Falls back to default entry files. Includes installed peer and optional dependencies.
-Skips react and react-dom subtrees and web-suffixed files. Internal imports are not followed.
+Follows relative module imports and re-exports from those entries. Skips web-only files and React subtrees.
 Stock Bun relaunches through the installed One CLI when available.
 Use --debug to print the installed dependency tree before scanning.
 Finding colors show estimated replacement difficulty when known:
@@ -205,7 +126,7 @@ async function printDependencyTree(directory: string, name: string) {
 
 function findingColor(code: string, message: string, hasFix: boolean) {
   if (hasFix) return 32
-  if (code === 'react-dom-client' || code === 'web-import' || code === 'canvas-context') return 31
+  if (['react-dom-client', 'react-dom-portal', 'web-import', 'canvas-context'].includes(code)) return 31
   if (code !== 'browser-global') return
   const api = /^"([^"]+)"/.exec(message)?.[1]?.replace(/^(?:window|globalThis|self)\./, '')
   switch (api) {
@@ -257,7 +178,7 @@ async function main(args: string[]) {
     }
   }
 
-  const directory = await mkdtemp(join(tmpdir(), 'one-npm-check-'))
+  const directory = await mkdtemp(join(await realpath(tmpdir()), 'one-npm-check-'))
   try {
     await Bun.write(
       join(directory, 'package.json'),
@@ -273,13 +194,19 @@ async function main(args: string[]) {
     let scanned = 0
     let findings = 0
     let incomplete = 0
-    async function scanFile(file: string) {
+    const scannedFiles = new Set<string>()
+    async function scanFile(file: string, root: string, importChain: string[] = []) {
+      if (scannedFiles.has(file)) return
+      const subpath = relative(root, file)
+      if (subpath === '..' || subpath.startsWith('..' + sep) || isAbsolute(subpath) ||
+          subpath.split(sep).includes('node_modules')) return
       if (/\.d\.[cm]?ts$/.test(file)) return
       const css = file.endsWith('.css')
       if (!css && !sourceFile.test(file)) return
       const platform = platformOf(css ? basename(file, '.css') : file)
       if (!includesTarget('native', platform)) return
 
+      scannedFiles.add(file)
       const label = relative(directory, file)
       const source = await Bun.file(file).text()
       scanned++
@@ -302,10 +229,15 @@ async function main(args: string[]) {
         const color = Bun.enableANSIColors ? findingColor(code, message, Boolean(fix)) : undefined
         const description = color ? `\x1b[${color}m${message}\x1b[39m` : message
         console.log(`[${code}] ${description}\n${location}`)
+        if (importChain.length) console.log(`Imported via ${importChain.join(' → ')}`)
       }
       const reportedOffsets = new Set<number>()
       const report: Report = (code, offset, message, _hint, fix) => {
-        if (code === 'browser-global') reportedOffsets.add(offset)
+        if (code === 'browser-global') {
+          if (/^"(?:document|window|self|globalThis)(?:\.document)?\.(?:createRange|getSelection)"/.test(message))
+            return
+          reportedOffsets.add(offset)
+        }
         reportFinding(code, offset, message, fix)
       }
       if (css) {
@@ -327,13 +259,23 @@ async function main(args: string[]) {
       }
       const info = checkJavaScript(label, source, 'native', report, platform)
       if (!info || info.browser || info.boundary === 'server') return
-      checkElementApis(label, source, (code, offset, message) => {
+      const { program } = parseSync(label, source, /\.[cm]?js$/.test(label) ? { lang: 'jsx' } : undefined)
+      checkWebApis(program, visitorKeys, (code, offset, message) => {
         if (!reportedOffsets.has(offset)) report(code, offset, message)
       })
       for (const edge of info.imports) {
-        if (edge.scope !== 'server' && /^react-dom\/client(?:\.js)?$/.test(edge.name)) {
+        if (edge.scope === 'server') continue
+        if (/^react-dom\/client(?:\.js)?$/.test(edge.name)) {
           report('react-dom-client', edge.start, 'React DOM client roots require a browser DOM.')
         }
+        if (!/^\.\.?\//.test(edge.name)) continue
+        let imported: string
+        try {
+          imported = Bun.resolveSync(edge.name, dirname(file))
+        } catch {
+          continue
+        }
+        await scanFile(imported, root, [...importChain, file])
       }
     }
 
@@ -386,7 +328,7 @@ async function main(args: string[]) {
             }
           }
         }
-        for (const file of [...files].sort()) await scanFile(file)
+        for (const file of [...files].sort()) await scanFile(file, root)
         await scanPackages(join(root, 'node_modules'))
       }
     }

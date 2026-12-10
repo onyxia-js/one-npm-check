@@ -7,7 +7,7 @@
   "bin": {
     "one-npm-check": "cli.ts"
   },
-  "files": ["cli.ts"],
+  "files": ["cli.ts", "web-apis.ts"],
   "dependencies": {
     "one": "3.2.5"
   }
