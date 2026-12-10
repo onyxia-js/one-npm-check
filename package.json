@@ -1,6 +1,6 @@
 {
   "name": "one-npm-check",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Scan npm package entry points for One native compatibility",
   "license": "MIT",
   "type": "module",
