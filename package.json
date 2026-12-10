@@ -5,7 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
-    "one-npm-check": "./cli.ts"
+    "one-npm-check": "cli.ts"
   },
   "files": ["cli.ts"],
   "dependencies": {
